@@ -1,0 +1,426 @@
+import { useEffect, useRef, useState } from "react";
+import { HandLandmarker, FaceLandmarker, DrawingUtils } from "@mediapipe/tasks-vision";
+import { GESTURES, FACE_GESTURES, createLandmarker, createFaceLandmarker, classify, classifyFace, faceMetrics } from "./gestures";
+import { getScores, postScore } from "./api";
+
+const ALL = GESTURES.map((g) => g.id);
+const FACE_ALL = FACE_GESTURES.map((g) => g.id);
+const STAGE_SETS = {
+  hand: [
+    { name: "Warm Up", limit: 4, pool: ["palm", "fist", "point"], note: "One hand, 4s timer, basic poses" },
+    { name: "Getting Going", limit: 3.5, pool: ALL, note: "One hand, all five poses" },
+    { name: "Quick Fingers", limit: 3, pool: ALL, note: "One hand, 3s timer" },
+    { name: "Speed Round", limit: 2.5, pool: ALL, note: "One hand, 2.5s timer" },
+    { name: "Final Stage", limit: 2, pool: ALL, note: "One hand, 2s timer. The last one." },
+  ],
+  hands2: [
+    { name: "Hands Up", limit: 6, pool: ["palm", "fist", "point"], double: true, note: "Use both hands, a different pose on each" },
+    { name: "Mix It Up", limit: 5.5, pool: ALL, double: true, note: "Both hands, all five poses" },
+    { name: "Double Trouble", limit: 5, pool: ALL, double: true, note: "Both hands, two different poses at once" },
+    { name: "Fast Hands", limit: 4.5, pool: ALL, double: true, note: "Both hands, 4.5s timer" },
+    { name: "Final Double", limit: 4, pool: ALL, double: true, note: "Both hands, 4s timer. The last one." },
+  ],
+  faces: [
+    { name: "Say Cheese", limit: 5, pool: ["smile", "surprise", "wide"], note: "Show the face on the card" },
+    { name: "Make a Face", limit: 4.5, pool: FACE_ALL, note: "All five expressions" },
+    { name: "Quick Faces", limit: 4, pool: FACE_ALL, note: "4s timer" },
+    { name: "Face Rush", limit: 3.5, pool: FACE_ALL, note: "3.5s timer" },
+    { name: "Final Face", limit: 3, pool: FACE_ALL, note: "3s timer. The last one." },
+  ],
+};
+const FACES = ["😄", "🤩", "😎", "🥳", "😁"];
+const ROUNDS = 3;
+const HOLD_MS = 350;
+const BELTS = [["White", 0], ["Yellow", 15], ["Orange", 40], ["Green", 75], ["Blue", 120], ["Black", 180]];
+const beltFor = (t) => [...BELTS].reverse().find((b) => t >= b[1]);
+const nextBelt = (t) => BELTS.find((b) => b[1] > t);
+const emojiOf = (id) => [...GESTURES, ...FACE_GESTURES].find((x) => x.id === id);
+
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* ignore */ } },
+};
+const rnd = (n) => Math.floor(Math.random() * n);
+
+function pickTarget(stage, prevKey) {
+  let t, key;
+  do {
+    const pool = [...stage.pool];
+    t = [pool.splice(rnd(pool.length), 1)[0]];
+    if (stage.double) t.push(pool[rnd(pool.length)]);
+    key = [...t].sort().join();
+  } while (key === prevKey);
+  return t;
+}
+
+export default function App() {
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const landmarker = useRef(null);
+  const faceLm = useRef(null);
+  const g = useRef({ score: 0, playing: false, mode: "hand", stages: STAGE_SETS.hand }).current;
+
+  const [screen, setScreen] = useState("home"); // home|permission|modes|intro|play|cleared|over|board
+  const [camStatus, setCamStatus] = useState("off"); // off|loading|ready
+  const [error, setError] = useState("");
+  const [name, setName] = useState(() => store.get("gr-name", ""));
+  const [progress, setProgress] = useState(() => store.get("gr-progress", { total: 0, best: 0 }));
+  const [stageIdx, setStageIdx] = useState(0);
+  const [round, setRound] = useState(0);
+  const [score, setScore] = useState(0);
+  const [target, setTarget] = useState([]);
+  const [pct, setPct] = useState(1);
+  const [won, setWon] = useState(false);
+  const [reaction, setReaction] = useState("😄");
+  const [modeBusy, setModeBusy] = useState(false);
+  const [canRevive, setCanRevive] = useState(true);
+  const [detected, setDetected] = useState("");
+  const [metrics, setMetrics] = useState(null);
+  const [copied, setCopied] = useState(false);
+  const [board, setBoard] = useState([]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    return () => {
+      cancelAnimationFrame(g.raf);
+      v?.srcObject?.getTracks().forEach((t) => t.stop());
+    };
+  }, [g]);
+
+  /* ---------- camera + tracking ---------- */
+  async function startCamera() {
+    setCamStatus("loading");
+    setError("");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: 1280, height: 720, facingMode: "user" },
+      });
+      videoRef.current.srcObject = stream;
+      await videoRef.current.play();
+      landmarker.current = await createLandmarker();
+      g.draw = new DrawingUtils(canvasRef.current.getContext("2d"));
+      setCamStatus("ready");
+      setScreen("modes");
+      loop();
+    } catch (e) {
+      setError(
+        e.name === "NotAllowedError"
+          ? "Camera blocked. Allow camera access in the address bar, then try again."
+          : "Could not start the camera or load hand tracking. Check your connection and try again."
+      );
+      setCamStatus("off");
+    }
+  }
+
+  function loop() {
+    const v = videoRef.current;
+    const c = canvasRef.current;
+    const now = performance.now();
+    if (v.readyState >= 2 && v.currentTime !== g.lastTime) {
+      g.lastTime = v.currentTime;
+      if (c.width !== v.videoWidth) { c.width = v.videoWidth; c.height = v.videoHeight; }
+      const ctx = c.getContext("2d");
+      ctx.clearRect(0, 0, c.width, c.height);
+      let seen = [];
+      if (g.mode === "faces") {
+        if (faceLm.current) {
+          const res = faceLm.current.detectForVideo(v, now);
+          res.faceLandmarks.forEach((lm, i) => {
+            const id = classifyFace(res.faceBlendshapes[i].categories, lm, v.videoWidth, v.videoHeight);
+            if (id) seen.push(id);
+            const d = g.draw;
+            // Head outline: the model's face oval stops at the hairline, so pad it for the forehead.
+            const xs = FaceLandmarker.FACE_LANDMARKS_FACE_OVAL.map((e) => lm[e.start].x);
+            const ys = FaceLandmarker.FACE_LANDMARKS_FACE_OVAL.map((e) => lm[e.start].y);
+            const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+            const hw = ((x1 - x0) / 2) * 1.3 * c.width, hh = ((y1 - y0) / 2) * 1.4 * c.height;
+            ctx.strokeStyle = "#39ff6a"; ctx.lineWidth = 3; ctx.setLineDash([10, 8]);
+            ctx.beginPath();
+            ctx.ellipse(((x0 + x1) / 2) * c.width, ((y0 + y1) / 2 - (y1 - y0) * 0.1) * c.height, hw, hh, 0, 0, 7);
+            ctx.stroke(); ctx.setLineDash([]);
+            const m = faceMetrics(res.faceBlendshapes[i].categories, lm, v.videoWidth, v.videoHeight);
+            if (now - (g.metricsAt || 0) > 150) { g.metricsAt = now; setMetrics(m); }
+            d.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_FACE_OVAL, { color: "#ffd23f", lineWidth: 4 });
+            d.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_LIPS, { color: "#ff5a5f", lineWidth: 3 });
+            d.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_LEFT_EYE, { color: "#ffffff", lineWidth: 3 });
+            d.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_RIGHT_EYE, { color: "#ffffff", lineWidth: 3 });
+            d.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_LEFT_EYEBROW, { color: "#ffffff", lineWidth: 3 });
+            d.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_RIGHT_EYEBROW, { color: "#ffffff", lineWidth: 3 });
+          });
+          const key = seen.join();
+          if (key !== g.seenKey) { g.seenKey = key; setDetected(seen[0] || ""); }
+        }
+      } else {
+        const res = landmarker.current.detectForVideo(v, now);
+        res.landmarks.forEach((lm) => {
+          g.draw.drawConnectors(lm, HandLandmarker.HAND_CONNECTIONS, { color: "#ffd23f", lineWidth: 4 });
+          g.draw.drawLandmarks(lm, { color: "#ffffff", radius: 3 });
+        });
+        seen = res.landmarks.map(classify).filter(Boolean);
+      }
+      if (g.playing) tick(seen, now);
+    }
+    g.raf = requestAnimationFrame(loop);
+  }
+
+  /* ---------- game flow (these only touch g and setters) ---------- */
+  function showIntro(idx) {
+    g.playing = false;
+    g.stageIdx = idx;
+    g.round = 0;
+    g.stageStartScore = g.score;
+    g.best = Math.max(g.best || 0, idx + 1);
+    setStageIdx(idx); setRound(0); setScore(g.score); setScreen("intro");
+  }
+
+  function startPlaying() {
+    const stage = g.stages[g.stageIdx];
+    g.target = pickTarget(stage, null);
+    g.limit = stage.limit;
+    g.deadline = performance.now() + g.limit * 1000;
+    g.holdStart = null;
+    g.playing = true;
+    setTarget(g.target); setPct(1); setScreen("play");
+  }
+
+  useEffect(() => {
+    if (screen !== "intro") return;
+    const t = setTimeout(startPlaying, 1800);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen, stageIdx]);
+
+  useEffect(() => {
+    if (screen !== "cleared") return;
+    const t = setTimeout(() => {
+      if (g.stageIdx === g.stages.length - 1) { setWon(true); setScreen("over"); }
+      else showIntro(g.stageIdx + 1);
+    }, 1700);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen]);
+
+  /* ---------- mode select ---------- */
+  async function pickMode(mode) {
+    setError("");
+    if (mode === "faces" && !faceLm.current) {
+      setModeBusy(true);
+      try {
+        faceLm.current = await Promise.race([
+          createFaceLandmarker(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 30000)),
+        ]);
+      } catch {
+        setError("Could not load face tracking. Check your connection and try again.");
+        setModeBusy(false);
+        return;
+      }
+      setModeBusy(false);
+    }
+    newRun(mode);
+  }
+
+  function tick(seen, now) {
+    const left = (g.deadline - now) / 1000;
+    if (left <= 0) {
+      g.playing = false;
+      setWon(false); setPct(0); setScreen("over");
+      return;
+    }
+    setPct(left / g.limit);
+    if (g.target.every((id) => seen.includes(id))) {
+      g.holdStart ??= now;
+      if (now - g.holdStart >= HOLD_MS) nextRound(now);
+    } else {
+      g.holdStart = null;
+    }
+  }
+
+  function nextRound(now) {
+    g.score += g.target.length;
+    g.round += 1;
+    setScore(g.score); setRound(g.round);
+    if (g.round >= ROUNDS) {
+      g.playing = false;
+      setReaction(FACES[rnd(FACES.length)]);
+      setScreen("cleared");
+      return;
+    }
+    const stage = g.stages[g.stageIdx];
+    g.target = pickTarget(stage, [...g.target].sort().join());
+    g.deadline = now + g.limit * 1000;
+    g.holdStart = null;
+    setTarget(g.target); setPct(1);
+  }
+
+  function newRun(mode) {
+    g.mode = mode;
+    g.stages = STAGE_SETS[mode];
+    g.score = 0; g.revived = false; g.best = 0; g.ending = false;
+    setCanRevive(true); setCopied(false);
+    showIntro(0);
+  }
+  function retryStage() { g.score = g.stageStartScore; showIntro(g.stageIdx); }
+  function revive() {
+    g.revived = true; setCanRevive(false);
+    showIntro(g.stageIdx); // keeps the score earned so far
+  }
+
+  async function endRun() {
+    if (g.ending) return;
+    g.ending = true;
+    const next = { total: progress.total + g.score, best: Math.max(progress.best, g.best || 0) };
+    setProgress(next); store.set("gr-progress", next);
+    if (g.score > 0) {
+      try { await postScore(name.trim() || "Player", g.score, g.best || 1); } catch { /* backend offline */ }
+    }
+    g.score = 0;
+    setBoard(await getScores());
+    setScreen("home");
+  }
+
+  function startGame() {
+    store.set("gr-name", name.trim());
+    if (camStatus === "ready") setScreen("modes"); else setScreen("permission");
+  }
+  async function openBoard() { setBoard(await getScores()); setScreen("board"); }
+  async function share() {
+    const text = `I reached Stage ${(g.best || 1)} with ${g.score} points in Gesture Rush!`;
+    try { await navigator.clipboard.writeText(text); setCopied(true); } catch { /* ignore */ }
+  }
+  useEffect(() => { getScores().then(setBoard); }, []);
+
+  /* ---------- ui ---------- */
+  const stage = g.stages[stageIdx];
+  const belt = beltFor(progress.total);
+  const nb = nextBelt(progress.total);
+  const camVisible = ["intro", "play", "cleared", "over"].includes(screen);
+
+  return (
+    <>
+      <div className={`cam ${camVisible ? "on" : ""}`}>
+        <video ref={videoRef} playsInline muted />
+        <canvas ref={canvasRef} />
+        {screen !== "play" && camVisible && <div className="dim" />}
+      </div>
+
+      {screen === "home" && (
+        <main className="page">
+          <h1>Gesture Rush</h1>
+          <p className="sub">Copy the pose before the bar runs out.</p>
+          <input value={name} maxLength={16} placeholder="Your name" onChange={(e) => setName(e.target.value)} />
+          <button className="big" onClick={startGame}>Start game</button>
+          <button className="alt" onClick={openBoard}>Leaderboard</button>
+          <p className="belt">
+            {belt[0]} Belt{nb ? `, ${nb[1] - progress.total} pts to ${nb[0]}` : ""}
+            {progress.best ? `. Highest: Stage ${progress.best}` : ""}
+          </p>
+          <ol className="steps">
+            <li><b>Allow the camera.</b> Video stays in your browser and is never uploaded.</li>
+            <li><b>Pick a mode.</b> Single hand, two hands, or faces. All solo.</li>
+            <li><b>Copy the prompt.</b> Hold the pose for a moment to lock it in.</li>
+          </ol>
+        </main>
+      )}
+
+      {screen === "permission" && (
+        <main className="page center">
+          <h2>Camera access needed</h2>
+          <p className="sub">This game tracks your hands and face with your webcam. The video stays on your device and is never uploaded.</p>
+          {error && <p className="err">{error}</p>}
+          <button className="big" disabled={camStatus === "loading"} onClick={startCamera}>
+            {camStatus === "loading" ? "Loading hand tracking…" : "Allow camera"}
+          </button>
+          <button className="ghost" onClick={() => setScreen("home")}>Cancel</button>
+        </main>
+      )}
+
+      {screen === "modes" && (
+        <main className="page center">
+          <h2>Choose game mode</h2>
+          <div className="modes">
+            <button className="mode" disabled={modeBusy} onClick={() => pickMode("hand")}>
+              <span>☝️</span><b>Single hand</b>
+              <small>{STAGE_SETS.hand.length} stages, {ROUNDS} rounds each. Copy the pose with one hand.</small>
+            </button>
+            <button className="mode" disabled={modeBusy} onClick={() => pickMode("hands2")}>
+              <span>✌️</span><b>Two hands</b>
+              <small>{STAGE_SETS.hands2.length} stages, {ROUNDS} rounds each. A different pose on each hand.</small>
+            </button>
+            <button className={`mode ${modeBusy ? "loading" : ""}`} disabled={modeBusy} onClick={() => pickMode("faces")}>
+              <span>😁</span><b>Faces</b>
+              <small>{modeBusy ? "Loading face tracking…" : "Smile, surprise, head tilt, brows, wide open. Copy the expression."}</small>
+            </button>
+          </div>
+          {error && <p className="err">{error}</p>}
+          <button className="ghost" onClick={() => setScreen("home")}>Back to menu</button>
+        </main>
+      )}
+
+      {screen === "board" && (
+        <main className="page center">
+          <h2>Leaderboard</h2>
+          {board.length === 0 ? <p className="sub">No scores yet. Finish a run to post one.</p> : (
+            <ol className="lb">
+              {board.map((s, i) => (
+                <li key={i}><span>{s.name}</span><em>Stage {s.stage ?? 1}</em><b>{s.score}</b></li>
+              ))}
+            </ol>
+          )}
+          <button className="ghost" onClick={() => setScreen("home")}>Back to menu</button>
+        </main>
+      )}
+
+      {screen === "intro" && (
+        <main className="page center overlay">
+          <p className="kicker">{stageIdx === 0 ? "Warm up" : `Stage ${stageIdx + 1}`}</p>
+          <h2 className="huge">{stage.name}</h2>
+          <p className="sub">{stage.note}</p>
+        </main>
+      )}
+
+      {screen === "cleared" && (
+        <main className="page center overlay">
+          <div className="react" key={reaction}>{reaction}</div>
+          <h2 className="huge">Stage {stageIdx + 1} cleared</h2>
+          <p className="sub">{stageIdx === g.stages.length - 1 ? "That was the last stage." : `Next: ${g.stages[stageIdx + 1].name}`}</p>
+        </main>
+      )}
+
+      {screen === "play" && (
+        <div className="hud">
+          <div className="hl">
+            <p className="stg">Stage {stageIdx + 1}: {stage.name}</p>
+            <p className="pts">{score}</p>
+          </div>
+          <div className="card" key={target.join() + round}>
+            <div className="em">{target.map((id) => <span key={id}>{emojiOf(id).emoji}</span>)}</div>
+            <b>{target.map((id) => emojiOf(id).label).join(" + ")}</b>
+            <small>Round {round + 1} / {ROUNDS}{stage.double ? ", show both hands" : ""}</small>
+            <div className="bar"><i style={{ width: `${pct * 100}%` }} /></div>
+          </div>
+          {g.mode === "faces" && (
+            <p className="det">
+              {detected ? `Detected: ${emojiOf(detected).emoji} ${emojiOf(detected).label}` : "No expression detected"}
+              {metrics && <small>smile {metrics.smile.toFixed(2)} · mouth {metrics.jaw.toFixed(2)} · brows {metrics.brow.toFixed(2)} · tilt {Math.round(metrics.tilt)}°</small>}
+            </p>
+          )}
+          <p className="hr">{belt[0]} Belt</p>
+        </div>
+      )}
+
+      {screen === "over" && (
+        <main className="page center overlay">
+          <h2 className="huge">{won ? `All ${g.stages.length} stages cleared` : "Game over"}</h2>
+          <p className="big-line">Stage {stageIdx + 1}, score {score}</p>
+          {!won && <button className="big" onClick={retryStage}>Retry stage</button>}
+          {!won && <button className="white" disabled={!canRevive} onClick={revive}>
+            Revive, keep score ({canRevive ? "1" : "0"}/run)
+          </button>}
+          <button className="white" onClick={endRun}>Back to menu</button>
+          <button className="ghost" onClick={share}>{copied ? "Copied to clipboard" : "Share score"}</button>
+        </main>
+      )}
+    </>
+  );
+}
