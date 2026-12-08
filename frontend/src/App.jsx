@@ -1,21 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { HandLandmarker, FaceLandmarker, DrawingUtils } from "@mediapipe/tasks-vision";
-import { GESTURES, FACE_GESTURES, FINGER_POSES, createLandmarker, createFaceLandmarker, classify, classifyFingers, classifyFace, faceMetrics } from "./gestures";
+import { GESTURES, FACE_GESTURES, FINGER_POSES, createLandmarker, createFaceLandmarker, classifyFingers, classifyFace, faceMetrics } from "./gestures";
 import { getScores, postScore } from "./api";
 
-const ALL = GESTURES.map((g) => g.id);
 const FACE_ALL = FACE_GESTURES.map((g) => g.id);
 
 const STAGE_SETS = {
   // Single hand has no stages or rounds: an endless run through every finger combination.
   hand: [{ name: "Finger Rush", limit: 4, free: true, note: "Copy every hand emoji" }],
-  hands2: [
-    { name: "Hands Up", limit: 6, pool: ["palm", "fist", "point"], double: true, note: "Use both hands, a different pose on each" },
-    { name: "Mix It Up", limit: 5.5, pool: ALL, double: true, note: "Both hands, all five poses" },
-    { name: "Double Trouble", limit: 5, pool: ALL, double: true, note: "Both hands, two different poses at once" },
-    { name: "Fast Hands", limit: 4.5, pool: ALL, double: true, note: "Both hands, 4.5s timer" },
-    { name: "Final Double", limit: 4, pool: ALL, double: true, note: "Both hands, 4s timer. The last one." },
-  ],
+  // Two hands is endless too: two different hand emojis at once, one per hand.
+  hands2: [{ name: "Double Rush", limit: 6, free: true, double: true, note: "Two emojis, a different pose on each hand" }],
   faces: [
     { name: "Say Cheese", limit: 5, pool: ["smile", "surprise", "wide"], note: "Show the face on the card" },
     { name: "Make a Face", limit: 4.5, pool: FACE_ALL, note: "All five expressions" },
@@ -26,8 +20,36 @@ const STAGE_SETS = {
 };
 const FACES = ["😄", "🤩", "😎", "🥳", "😁"];
 const ROUNDS = 3;
+const keyOf = (id) => FINGER_POSES.find((p) => p.id === id).key;
+// Shuffled deck of every hand emoji, with no two neighbours needing the same hand pose.
+function mixDeck() {
+  const d = shuffle(FINGER_POSES.map((p) => p.id));
+  for (let i = 1; i < d.length; i++) {
+    if (keyOf(d[i]) !== keyOf(d[i - 1])) continue;
+    const j = d.findIndex((x, k) => k > i && keyOf(x) !== keyOf(d[i - 1]));
+    if (j > -1) [d[i], d[j]] = [d[j], d[i]];
+  }
+  return d;
+}
+// Two emojis that need two different hand poses, and not the same poses as the previous pair.
+function pickPair(prev) {
+  const prevKeys = (prev || []).map(keyOf).sort().join();
+  let pair;
+  do {
+    const a = FINGER_POSES[rnd(FINGER_POSES.length)];
+    const others = FINGER_POSES.filter((p) => p.key !== a.key);
+    pair = [a.id, others[rnd(others.length)].id];
+  } while (pair.map(keyOf).sort().join() === prevKeys);
+  return pair;
+}
 const shuffle = (a) => { const r = [...a]; for (let i = r.length - 1; i > 0; i--) { const j = rnd(i + 1); [r[i], r[j]] = [r[j], r[i]]; } return r; };
 const HOLD_MS = 350;
+// Static details shown after the roll number is submitted. Replace with a real lookup later.
+const STUDENT = { name: "Nanda Kumar", department: "Computer Science" };
+// Modes unlock in order: finishing one unlocks the next.
+const MODE_ORDER = ["hand", "hands2", "faces"];
+const MODE_NAMES = { hand: "Single hand", hands2: "Two hands", faces: "Faces" };
+const PAIRS_TO_FINISH = 10; // Two hands is complete after this many pairs
 const BELTS = [["White", 0], ["Yellow", 15], ["Orange", 40], ["Green", 75], ["Blue", 120], ["Black", 180]];
 const beltFor = (t) => [...BELTS].reverse().find((b) => t >= b[1]);
 const nextBelt = (t) => BELTS.find((b) => b[1] > t);
@@ -60,7 +82,8 @@ export default function App() {
   const [screen, setScreen] = useState("home"); // home|permission|modes|intro|play|cleared|over|board
   const [camStatus, setCamStatus] = useState("off"); // off|loading|ready
   const [error, setError] = useState("");
-  const [name, setName] = useState(() => store.get("gr-name", ""));
+  // The roll number is never remembered: the field starts empty on every load.
+  const [name, setName] = useState(() => { try { localStorage.removeItem("gr-name"); } catch { /* ignore */ } return ""; });
   const [progress, setProgress] = useState(() => store.get("gr-progress", { total: 0, best: 0 }));
   const [stageIdx, setStageIdx] = useState(0);
   const [round, setRound] = useState(0);
@@ -68,6 +91,9 @@ export default function App() {
   const [target, setTarget] = useState([]);
   const [pct, setPct] = useState(1);
   const [won, setWon] = useState(false);
+  const [profile, setProfile] = useState(null); // set when the roll number is submitted with the Go button
+  const [unlocked, setUnlocked] = useState(() => store.get("gr-unlocked", ["hand"]));
+  const [newUnlock, setNewUnlock] = useState("");
   const [reaction, setReaction] = useState("😄");
   const [modeBusy, setModeBusy] = useState(false);
   const [canRevive, setCanRevive] = useState(true);
@@ -85,27 +111,50 @@ export default function App() {
   }, [g]);
 
   /* ---------- camera + tracking ---------- */
+  // Back to the permission screen and stop everything: the game can't run without a working camera.
+  function cameraLost(msg) {
+    g.playing = false;
+    cancelAnimationFrame(g.raf);
+    videoRef.current?.srcObject?.getTracks().forEach((t) => t.stop());
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setCamStatus("off");
+    setError(msg);
+    setScreen("permission");
+  }
+
   async function startCamera() {
     setCamStatus("loading");
     setError("");
+    let stream;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error("unsupported"), { name: "Unsupported" });
+      stream = await navigator.mediaDevices.getUserMedia({
         video: { width: 1280, height: 720, facingMode: "user" },
       });
       videoRef.current.srcObject = stream;
       await videoRef.current.play();
       landmarker.current = await createLandmarker();
       g.draw = new DrawingUtils(canvasRef.current.getContext("2d"));
+      // If the camera is unplugged or blocked later, stop and ask again.
+      stream.getVideoTracks().forEach((t) => {
+        t.onended = () => cameraLost("The camera stopped working. Check it is connected and allowed, then try again.");
+      });
+      g.lastFrameAt = performance.now();
       setCamStatus("ready");
       setScreen("modes");
       loop();
     } catch (e) {
-      setError(
-        e.name === "NotAllowedError"
-          ? "Camera blocked. Allow camera access in the address bar, then try again."
-          : "Could not start the camera or load hand tracking. Check your connection and try again."
-      );
+      stream?.getTracks().forEach((t) => t.stop()); // don't leave the camera light on after a failure
+      if (videoRef.current) videoRef.current.srcObject = null;
+      const msgs = {
+        NotAllowedError: "Camera blocked. Allow camera access in the address bar, then try again.",
+        NotFoundError: "No camera found. Connect a camera, then try again.",
+        NotReadableError: "The camera is busy or not working. Close other apps using it, then try again.",
+        Unsupported: "This browser can't use the camera here. Open the game on https or localhost in a current browser.",
+      };
+      setError(msgs[e.name] || "Could not start the camera or load hand tracking. Check your connection and try again.");
       setCamStatus("off");
+      setScreen("permission");
     }
   }
 
@@ -113,8 +162,16 @@ export default function App() {
     const v = videoRef.current;
     const c = canvasRef.current;
     const now = performance.now();
+    // After the tab was in the background the loop pauses; don't mistake that for a dead camera.
+    if (now - (g.lastLoopAt || now) > 1000) g.lastFrameAt = now;
+    g.lastLoopAt = now;
+    if (now - (g.lastFrameAt || now) > 3000) {
+      cameraLost("The camera isn't sending video. Check it is working, then try again.");
+      return;
+    }
     if (v.readyState >= 2 && v.currentTime !== g.lastTime) {
       g.lastTime = v.currentTime;
+      g.lastFrameAt = now;
       if (c.width !== v.videoWidth) { c.width = v.videoWidth; c.height = v.videoHeight; }
       const ctx = c.getContext("2d");
       ctx.clearRect(0, 0, c.width, c.height);
@@ -153,7 +210,7 @@ export default function App() {
           g.draw.drawConnectors(lm, HandLandmarker.HAND_CONNECTIONS, { color: "#ffd23f", lineWidth: 4 });
           g.draw.drawLandmarks(lm, { color: "#ffffff", radius: 3 });
         });
-        seen = res.landmarks.map(g.mode === "hand" ? classifyFingers : classify).filter(Boolean);
+        seen = res.landmarks.flatMap(classifyFingers);
       }
       if (g.playing) tick(seen, now);
     }
@@ -172,8 +229,8 @@ export default function App() {
 
   function startPlaying() {
     const stage = g.stages[g.stageIdx];
-    if (stage.free) { g.deck = shuffle(FINGER_POSES.map((p) => p.id)); g.deckPos = 0; g.laps = 0; }
-    g.target = stage.free ? [g.deck[0]] : pickTarget(stage, null);
+    if (stage.free) { g.deck = mixDeck(); g.deckPos = 0; g.laps = 0; g.count = 0; }
+    g.target = !stage.free ? pickTarget(stage, null) : stage.double ? pickPair(null) : [g.deck[0]];
     g.limit = stage.limit;
     g.deadline = performance.now() + g.limit * 1000;
     g.holdStart = null;
@@ -200,6 +257,8 @@ export default function App() {
 
   /* ---------- mode select ---------- */
   async function pickMode(mode) {
+    if (!unlocked.includes(mode)) return;
+    if (camStatus !== "ready") { setScreen("permission"); return; }
     setError("");
     if (mode === "faces" && !faceLm.current) {
       setModeBusy(true);
@@ -234,21 +293,40 @@ export default function App() {
     }
   }
 
+  function winRun() {
+    g.playing = false;
+    const next = MODE_ORDER[MODE_ORDER.indexOf(g.mode) + 1];
+    // Read from storage: this runs inside the camera loop, whose closure holds stale state.
+    const cur = store.get("gr-unlocked", ["hand"]);
+    if (next && !cur.includes(next)) {
+      const nu = [...cur, next];
+      setUnlocked(nu); store.set("gr-unlocked", nu);
+      setNewUnlock(next);
+    }
+    setWon(true); setScreen("over");
+  }
+
   function nextRound(now) {
     g.score += g.target.length;
     g.round += 1;
     setScore(g.score); setRound(g.round);
     const stage = g.stages[g.stageIdx];
+    if (stage.free && stage.double) {
+      // Two hands: PAIRS_TO_FINISH pairs completes the mode. The timer tightens a little each pair.
+      g.count += 1;
+      if (g.count >= PAIRS_TO_FINISH) { winRun(); return; }
+      g.limit = Math.max(3, stage.limit - g.count * 0.2);
+      g.target = pickPair(g.target);
+      g.deadline = now + g.limit * 1000;
+      g.holdStart = null;
+      setTarget(g.target); setPct(1);
+      return;
+    }
     if (stage.free) {
-      // Endless: walk the shuffled deck of finger poses; reshuffle after each lap and get a bit faster.
+      // Single hand: one pass through every hand emoji completes the mode.
       g.deckPos += 1;
-      if (g.deckPos >= g.deck.length) {
-        const last = g.deck[g.deck.length - 1];
-        do { g.deck = shuffle(FINGER_POSES.map((p) => p.id)); } while (g.deck[0] === last);
-        g.deckPos = 0;
-        g.laps += 1;
-        g.limit = Math.max(2, stage.limit - g.laps * 0.5);
-      }
+      if (g.deckPos >= g.deck.length) { winRun(); return; }
+      g.limit = Math.max(2.5, stage.limit - g.deckPos * 0.08);
       g.target = [g.deck[g.deckPos]];
       g.deadline = now + g.limit * 1000;
       g.holdStart = null;
@@ -271,6 +349,7 @@ export default function App() {
     g.mode = mode;
     g.stages = STAGE_SETS[mode];
     g.score = 0; g.revived = false; g.best = 0; g.ending = false;
+    setNewUnlock("");
     setCanRevive(true); setCopied(false);
     showIntro(0);
   }
@@ -293,13 +372,18 @@ export default function App() {
     setScreen("home");
   }
 
+  function submitRoll() {
+    const roll = name.trim();
+    if (roll) setProfile({ ...STUDENT, roll });
+  }
+
   function startGame() {
-    store.set("gr-name", name.trim());
-    if (camStatus === "ready") setScreen("modes"); else setScreen("permission");
+    const live = videoRef.current?.srcObject?.getVideoTracks().some((t) => t.readyState === "live");
+    if (camStatus === "ready" && live) setScreen("modes"); else setScreen("permission");
   }
   async function openBoard() { setBoard(await getScores()); setScreen("board"); }
   async function share() {
-    const text = g.mode === "hand" ? `I scored ${g.score} points in Gesture Rush!` : `I reached Stage ${(g.best || 1)} with ${g.score} points in Gesture Rush!`;
+    const text = g.stages[0].free ? `I scored ${g.score} points in Gesture Rush!` : `I reached Stage ${(g.best || 1)} with ${g.score} points in Gesture Rush!`;
     try { await navigator.clipboard.writeText(text); setCopied(true); } catch { /* ignore */ }
   }
   useEffect(() => { getScores().then(setBoard); }, []);
@@ -322,16 +406,28 @@ export default function App() {
         <main className="page">
           <h1>Gesture Rush</h1>
           <p className="sub">Copy the pose before the bar runs out.</p>
-          <input value={name} maxLength={16} placeholder="Your name" onChange={(e) => setName(e.target.value)} />
-          <button className="big" onClick={startGame}>Start game</button>
+          <div className="rollbox">
+            <input
+              value={name}
+              maxLength={16}
+              placeholder="Enter your roll number"
+              onChange={(e) => { setName(e.target.value); setProfile(null); }}
+              onKeyDown={(e) => { if (e.key === "Enter") submitRoll(); }}
+            />
+            <button className="go" aria-label="Go" disabled={!name.trim()} onClick={submitRoll}>➜</button>
+          </div>
+          {profile && (
+            <dl className="profile">
+              <div><dt>Name</dt><dd>{profile.name}</dd></div>
+              <div><dt>Roll number</dt><dd>{profile.roll}</dd></div>
+              <div><dt>Department</dt><dd>{profile.department}</dd></div>
+            </dl>
+          )}
+          {profile && <button className="big" onClick={startGame}>Start game</button>}
           <button className="alt" onClick={openBoard}>Leaderboard</button>
-          <p className="belt">
-            {belt[0]} Belt{nb ? `, ${nb[1] - progress.total} pts to ${nb[0]}` : ""}
-            {progress.best ? `. Highest: Stage ${progress.best}` : ""}
-          </p>
           <ol className="steps">
             <li><b>Allow the camera.</b> Video stays in your browser and is never uploaded.</li>
-            <li><b>Pick a mode.</b> Single hand, two hands, or faces. All solo.</li>
+            <li><b>Unlock modes in order.</b> Start with single hand, then two hands, then faces. All solo.</li>
             <li><b>Copy the prompt.</b> Hold the pose for a moment to lock it in.</li>
           </ol>
         </main>
@@ -351,19 +447,19 @@ export default function App() {
 
       {screen === "modes" && (
         <main className="page center">
-          <h2>Choose game mode</h2>
+          <h2>Game modes</h2>
           <div className="modes">
             <button className="mode" disabled={modeBusy} onClick={() => pickMode("hand")}>
               <span>☝️</span><b>Single hand</b>
-              <small>Copy every hand emoji with one hand, one after another. No stages, just keep going.</small>
+              <small>Copy every hand emoji with one hand, one after another.</small>
             </button>
-            <button className="mode" disabled={modeBusy} onClick={() => pickMode("hands2")}>
-              <span>✌️</span><b>Two hands</b>
-              <small>{STAGE_SETS.hands2.length} stages, {ROUNDS} rounds each. A different pose on each hand.</small>
+            <button className={`mode ${unlocked.includes("hands2") ? "" : "locked"}`} disabled={modeBusy || !unlocked.includes("hands2")} onClick={() => pickMode("hands2")}>
+              <span>🙌</span><b>Two hands</b>
+              <small>{unlocked.includes("hands2") ? "Copy two hand emojis at once, a different pose on each hand." : "🔒 Finish Single hand to unlock."}</small>
             </button>
-            <button className={`mode ${modeBusy ? "loading" : ""}`} disabled={modeBusy} onClick={() => pickMode("faces")}>
+            <button className={`mode ${modeBusy ? "loading" : ""} ${unlocked.includes("faces") ? "" : "locked"}`} disabled={modeBusy || !unlocked.includes("faces")} onClick={() => pickMode("faces")}>
               <span>😁</span><b>Faces</b>
-              <small>{modeBusy ? "Loading face tracking…" : "Smile, surprise, head tilt, brows, wide open. Copy the expression."}</small>
+              <small>{!unlocked.includes("faces") ? "🔒 Finish Two hands to unlock." : modeBusy ? "Loading face tracking…" : "Smile, surprise, head tilt, brows, wide open. Copy the expression."}</small>
             </button>
           </div>
           {error && <p className="err">{error}</p>}
@@ -411,7 +507,7 @@ export default function App() {
             <div className="em">{target.map((id) => <span key={id}>{emojiOf(id).emoji}</span>)}</div>
             <b>{target.map((id) => emojiOf(id).label).join(" + ")}</b>
             {stage.free
-              ? <small>Copy the hand pose. Thumb doesn't count.</small>
+              ? <small>{stage.double ? "Show both hands, a different pose on each. Thumb doesn't count." : "Copy the hand pose. Thumb doesn't count."}</small>
               : <small>Round {round + 1} / {ROUNDS}{stage.double ? ", show both hands" : ""}</small>}
             <div className="bar"><i style={{ width: `${pct * 100}%` }} /></div>
           </div>
@@ -427,7 +523,8 @@ export default function App() {
 
       {screen === "over" && (
         <main className="page center overlay">
-          <h2 className="huge">{won ? `All ${g.stages.length} stages cleared` : "Game over"}</h2>
+          <h2 className="huge">{won ? (stage.free ? `${MODE_NAMES[g.mode]} complete!` : `All ${g.stages.length} stages cleared`) : "Game over"}</h2>
+          {won && newUnlock && <p className="sub">Unlocked: {MODE_NAMES[newUnlock]}</p>}
           <p className="big-line">{stage.free ? `Score ${score}` : `Stage ${stageIdx + 1}, score ${score}`}</p>
           {!won && <button className="big" onClick={retryStage}>{stage.free ? "Play again" : "Retry stage"}</button>}
           {!won && <button className="white" disabled={!canRevive} onClick={revive}>

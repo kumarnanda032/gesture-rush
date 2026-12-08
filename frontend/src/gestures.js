@@ -40,24 +40,39 @@ export function classify(lm) {
   return null;
 }
 
-// Single-hand mode: every hand emoji that can be told apart by which of the four
-// fingers (index, middle, ring, pinky) are up. The thumb is ignored because it is
-// too unreliable to track. Bits are in the order index, middle, ring, pinky.
+// Single-hand mode: every hand emoji. The camera can only tell which of the four
+// fingers (index, middle, ring, pinky) are up, so each emoji maps to a finger
+// pattern `key` ("f_" + index, middle, ring, pinky as 1 = up). Emojis that share a
+// pattern (e.g. ✊ and 👊) are accepted by the same hand pose. The thumb is ignored.
+const P = (key, label, emoji) => ({ id: `${key}_${emoji}`, key: `f_${key}`, label, emoji });
 export const FINGER_POSES = [
-  { id: "f_0000", label: "Fist", emoji: "✊" },
-  { id: "f_1000", label: "Point Up", emoji: "☝️" },
-  { id: "f_1100", label: "Peace Sign", emoji: "✌️" },
-  { id: "f_1001", label: "Rock On", emoji: "🤘" },
-  { id: "f_0001", label: "Call Me", emoji: "🤙" },
-  { id: "f_0111", label: "OK Sign", emoji: "👌" },
-  { id: "f_1111", label: "Open Palm", emoji: "🖐️" },
+  P("0000", "Raised Fist", "✊"),
+  P("0000", "Fist Bump", "👊"),
+  P("0000", "Left Fist", "🤛"),
+  P("0000", "Right Fist", "🤜"),
+  P("1000", "Point Up", "☝️"),
+  P("1000", "Point Up", "👆"),
+  P("1000", "Point Right", "👉"),
+  P("1000", "Point Left", "👈"),
+  P("1000", "Point Down", "👇"),
+  P("1100", "Peace Sign", "✌️"),
+  P("1100", "Crossed Fingers", "🤞"),
+  P("1001", "Rock On", "🤘"),
+  P("1001", "Love You", "🤟"),
+  P("0001", "Call Me", "🤙"),
+  P("0111", "OK Sign", "👌"),
+  P("1111", "Open Palm", "🖐️"),
+  P("1111", "Raised Hand", "✋"),
+  P("1111", "Back of Hand", "🤚"),
+  P("1111", "Vulcan Salute", "🖖"),
 ];
 
-// Reports exactly which of the four fingers are up, so every pose is detectable.
+// Reports which fingers are up, as every emoji id that pattern satisfies.
 export function classifyFingers(lm) {
   const wrist = lm[0];
   const up = (tip, pip) => (dist(lm[tip], wrist) > dist(lm[pip], wrist) * 1.05 ? 1 : 0);
-  return `f_${[up(8, 6), up(12, 10), up(16, 14), up(20, 18)].join("")}`;
+  const key = `f_${[up(8, 6), up(12, 10), up(16, 14), up(20, 18)].join("")}`;
+  return FINGER_POSES.filter((p) => p.key === key).map((p) => p.id);
 }
 
 export const FACE_GESTURES = [
