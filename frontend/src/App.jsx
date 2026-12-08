@@ -55,11 +55,18 @@ const beltFor = (t) => [...BELTS].reverse().find((b) => t >= b[1]);
 const nextBelt = (t) => BELTS.find((b) => b[1] > t);
 const emojiOf = (id) => [...GESTURES, ...FACE_GESTURES, ...FINGER_POSES].find((x) => x.id === id);
 
+const PREVIEW = {
+  hand: { icon: "back_hand", title: "Single hand", desc: "Copy every hand emoji with one hand until you clear the deck.", locked: "" },
+  hands2: { icon: "sign_language", title: "Two hands", desc: "Two emojis at once, a different pose on each hand.", locked: "Locked · Finish Single hand" },
+  faces: { icon: "sentiment_satisfied", title: "Faces", desc: "Hold each facial expression before the timer runs out.", locked: "Locked · Finish Two hands" },
+};
+
 const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* ignore */ } },
 };
 const rnd = (n) => Math.floor(Math.random() * n);
+const fmtTime = (ms) => { const t = Math.round(ms / 1000); return `${Math.floor(t / 60)} min ${String(t % 60).padStart(2, "0")} s`; };
 
 function pickTarget(stage, prevKey) {
   let t, key;
@@ -101,6 +108,7 @@ export default function App() {
   const [metrics, setMetrics] = useState(null);
   const [copied, setCopied] = useState(false);
   const [board, setBoard] = useState([]);
+  const [previewMode, setPreviewMode] = useState("hand");
 
   useEffect(() => {
     const v = videoRef.current;
@@ -234,6 +242,7 @@ export default function App() {
     g.limit = stage.limit;
     g.deadline = performance.now() + g.limit * 1000;
     g.holdStart = null;
+    g.segStart = performance.now();
     g.playing = true;
     setTarget(g.target); setPct(1); setScreen("play");
   }
@@ -281,6 +290,7 @@ export default function App() {
     const left = (g.deadline - now) / 1000;
     if (left <= 0) {
       g.playing = false;
+      g.playMs += now - g.segStart;
       setWon(false); setPct(0); setScreen("over");
       return;
     }
@@ -295,6 +305,7 @@ export default function App() {
 
   function winRun() {
     g.playing = false;
+    g.playMs += performance.now() - g.segStart;
     const next = MODE_ORDER[MODE_ORDER.indexOf(g.mode) + 1];
     // Read from storage: this runs inside the camera loop, whose closure holds stale state.
     const cur = store.get("gr-unlocked", ["hand"]);
@@ -335,6 +346,7 @@ export default function App() {
     }
     if (g.round >= ROUNDS) {
       g.playing = false;
+      g.playMs += now - g.segStart;
       setReaction(FACES[rnd(FACES.length)]);
       setScreen("cleared");
       return;
@@ -348,7 +360,7 @@ export default function App() {
   function newRun(mode) {
     g.mode = mode;
     g.stages = STAGE_SETS[mode];
-    g.score = 0; g.revived = false; g.best = 0; g.ending = false;
+    g.score = 0; g.revived = false; g.best = 0; g.ending = false; g.playMs = 0;
     setNewUnlock("");
     setCanRevive(true); setCopied(false);
     showIntro(0);
@@ -394,6 +406,26 @@ export default function App() {
   const nb = nextBelt(progress.total);
   const camVisible = ["intro", "play", "cleared", "over"].includes(screen);
 
+  const unlockedIn = (m) => unlocked.includes(m);
+  const pv = PREVIEW[previewMode];
+  const pvLocked = !unlockedIn(previewMode);
+  const nextAt = nb ? nb[1] : null;
+  const beltPct = nb ? Math.min(100, ((progress.total - belt[1]) / (nb[1] - belt[1])) * 100) : 100;
+
+  const Top = () => (
+    <header className="topbar">
+      <div className="brand">
+        <div className="logo"><span className="material-symbols-outlined" aria-hidden="true">front_hand</span></div>
+        <span>Gesture Rush</span>
+      </div>
+      <div className="pill"><span className="material-symbols-outlined" aria-hidden="true">videocam</span>Browser-only camera</div>
+    </header>
+  );
+  const Foot = () => (
+    <footer className="foot"><span>Gesture Rush · Solo Pose Challenge</span><span>On-device vision · No video stored</span></footer>
+  );
+  const Icon = ({ n }) => <span className="material-symbols-outlined" aria-hidden="true">{n}</span>;
+
   return (
     <>
       <div className={`cam ${camVisible ? "on" : ""}`}>
@@ -403,97 +435,184 @@ export default function App() {
       </div>
 
       {screen === "home" && (
-        <main className="page">
-          <h1>Gesture Rush</h1>
-          <p className="sub">Copy the pose before the bar runs out.</p>
-          <div className="rollbox">
-            <input
-              value={name}
-              maxLength={16}
-              placeholder="Enter your roll number"
-              onChange={(e) => { setName(e.target.value); setProfile(null); }}
-              onKeyDown={(e) => { if (e.key === "Enter") submitRoll(); }}
-            />
-            <button className="go" aria-label="Go" disabled={!name.trim()} onClick={submitRoll}>➜</button>
-          </div>
-          {profile && (
-            <dl className="profile">
-              <div><dt>Name</dt><dd>{profile.name}</dd></div>
-              <div><dt>Roll number</dt><dd>{profile.roll}</dd></div>
-              <div><dt>Department</dt><dd>{profile.department}</dd></div>
-            </dl>
-          )}
-          {profile && <button className="big" onClick={startGame}>Start game</button>}
-          <button className="alt" onClick={openBoard}>Leaderboard</button>
-          <ol className="steps">
-            <li><b>Allow the camera.</b> Video stays in your browser and is never uploaded.</li>
-            <li><b>Unlock modes in order.</b> Start with single hand, then two hands, then faces. All solo.</li>
-            <li><b>Copy the prompt.</b> Hold the pose for a moment to lock it in.</li>
-          </ol>
-        </main>
+        <div className="shell">
+          <Top />
+          <main className="stage-wrap">
+            <div className="col" style={{ width: "100%" }}>
+            <div className="hero">
+              <h1>Gesture Rush</h1>
+              <p className="lead">Copy the pose before the bar runs out.</p>
+            </div>
+            <div className="home-grid">
+              <section className="col">
+                <article className="card-el">
+                  <header className="card-head">
+                    <span className="label">Solo mode progression</span>
+                    <div className="tabs" role="tablist" aria-label="Game modes">
+                      {MODE_ORDER.map((m, i) => (
+                        <button key={m} type="button" role="tab" className="tab" aria-selected={previewMode === m} onClick={() => setPreviewMode(m)}>
+                          {!unlockedIn(m) && <Icon n="lock" />}{i + 1}. {MODE_NAMES[m]}
+                        </button>
+                      ))}
+                    </div>
+                  </header>
+                  <div className="preview">
+                    <div className="preview-main">
+                      <div className="icon-tile"><Icon n={pv.icon} /></div>
+                      <div className="preview-text">
+                        <span className={`badge ${pvLocked ? "locked" : ""}`}>{pvLocked ? pv.locked : `Unlocked · Stage ${MODE_ORDER.indexOf(previewMode) + 1}`}</span>
+                        <h2 style={{ fontSize: 20 }}>{pv.title}</h2>
+                        <p className="muted">{pv.desc}</p>
+                      </div>
+                    </div>
+                    <div className="meter">
+                      <div className="meter-row"><span>{belt[0]} belt</span><span className="mono">{progress.total}{nextAt ? ` / ${nextAt}` : ""}</span></div>
+                      <div className="track"><i style={{ width: `${beltPct}%` }} /></div>
+                    </div>
+                  </div>
+                </article>
+
+                <ol className="steps">
+                  <li className="card-out"><span className="step-num">1</span><h3>Allow the camera.</h3><p className="muted">Video stays in your browser and is never uploaded.</p></li>
+                  <li className="card-out"><span className="step-num">2</span><h3>Unlock modes in order.</h3><p className="muted">Start with single hand, then two hands, then faces. All solo.</p></li>
+                  <li className="card-out"><span className="step-num">3</span><h3>Copy the prompt.</h3><p className="muted">Hold the pose for a moment to lock it in.</p></li>
+                </ol>
+              </section>
+
+              <aside>
+                <article className="card-el" style={{ padding: 28 }}>
+                  <header className="card-head" style={{ flexWrap: "nowrap", alignItems: "flex-start" }}>
+                    <div className="stack" style={{ gap: 4 }}>
+                      <h2>Player check-in</h2>
+                      <p className="muted">Enter your roll number to load your profile.</p>
+                    </div>
+                    {profile && <span className="verified"><Icon n="verified" />Verified</span>}
+                  </header>
+
+                  <form className="field" onSubmit={(e) => { e.preventDefault(); submitRoll(); }}>
+                    <label className="label" htmlFor="roll">Roll number</label>
+                    <div className="field-row">
+                      <input
+                        id="roll"
+                        className="input"
+                        value={name}
+                        maxLength={16}
+                        inputMode="numeric"
+                        placeholder="Enter roll number (e.g. 1234)"
+                        onChange={(e) => { setName(e.target.value); setProfile(null); }}
+                      />
+                      <button type="submit" className="icon-btn" aria-label="Look up roll number" disabled={!name.trim()}><Icon n="arrow_forward" /></button>
+                    </div>
+                  </form>
+
+                  {profile && (
+                    <dl className="profile">
+                      <div><dt>Name</dt><dd>{profile.name}</dd></div>
+                      <hr />
+                      <div><dt>Roll number</dt><dd className="mono">{profile.roll}</dd></div>
+                      <hr />
+                      <div><dt>Department</dt><dd>{profile.department}</dd></div>
+                    </dl>
+                  )}
+
+                  <footer className="stack">
+                    {profile && <button className="btn btn-primary btn-block btn-lg" onClick={startGame}><Icon n="play_arrow" />Start game</button>}
+                    <button className="btn btn-secondary btn-block" onClick={openBoard}><Icon n="leaderboard" />Leaderboard</button>
+                  </footer>
+                </article>
+              </aside>
+            </div>
+            </div>
+          </main>
+          <Foot />
+        </div>
       )}
 
       {screen === "permission" && (
-        <main className="page center">
-          <h2>Camera access needed</h2>
-          <p className="sub">This game tracks your hands and face with your webcam. The video stays on your device and is never uploaded.</p>
-          {error && <p className="err">{error}</p>}
-          <button className="big" disabled={camStatus === "loading"} onClick={startCamera}>
-            {camStatus === "loading" ? "Loading hand tracking…" : "Allow camera"}
-          </button>
-          <button className="ghost" onClick={() => setScreen("home")}>Cancel</button>
-        </main>
+        <div className="shell">
+          <Top />
+          <main className="center-page">
+            <div className="card-el" style={{ alignItems: "flex-start" }}>
+              <div className="icon-tile"><Icon n="videocam" /></div>
+              <h2>Camera access needed</h2>
+              <p className="lead">This game tracks your hands and face with your webcam. The video stays on your device and is never uploaded.</p>
+              {error && <p className="err">{error}</p>}
+              <div className="stack" style={{ width: "100%" }}>
+                <button className="btn btn-primary btn-block btn-lg" disabled={camStatus === "loading"} onClick={startCamera}>
+                  {camStatus === "loading" ? "Loading hand tracking…" : "Allow camera"}
+                </button>
+                <button className="btn btn-ghost btn-block" onClick={() => setScreen("home")}>Cancel</button>
+              </div>
+            </div>
+          </main>
+          <Foot />
+        </div>
       )}
 
       {screen === "modes" && (
-        <main className="page center">
-          <h2>Game modes</h2>
-          <div className="modes">
-            <button className="mode" disabled={modeBusy} onClick={() => pickMode("hand")}>
-              <span>☝️</span><b>Single hand</b>
-              <small>Copy every hand emoji with one hand, one after another.</small>
-            </button>
-            <button className={`mode ${unlocked.includes("hands2") ? "" : "locked"}`} disabled={modeBusy || !unlocked.includes("hands2")} onClick={() => pickMode("hands2")}>
-              <span>🙌</span><b>Two hands</b>
-              <small>{unlocked.includes("hands2") ? "Copy two hand emojis at once, a different pose on each hand." : "🔒 Finish Single hand to unlock."}</small>
-            </button>
-            <button className={`mode ${modeBusy ? "loading" : ""} ${unlocked.includes("faces") ? "" : "locked"}`} disabled={modeBusy || !unlocked.includes("faces")} onClick={() => pickMode("faces")}>
-              <span>😁</span><b>Faces</b>
-              <small>{!unlocked.includes("faces") ? "🔒 Finish Two hands to unlock." : modeBusy ? "Loading face tracking…" : "Smile, surprise, head tilt, brows, wide open. Copy the expression."}</small>
-            </button>
-          </div>
-          {error && <p className="err">{error}</p>}
-          <button className="ghost" onClick={() => setScreen("home")}>Back to menu</button>
-        </main>
+        <div className="shell">
+          <Top />
+          <main className="center-page wide">
+            <div className="hero">
+              <h2>Game modes</h2>
+              <p className="muted">Finish a mode to unlock the next one.</p>
+            </div>
+            <div className="modes">
+              <button className="mode" disabled={modeBusy} onClick={() => pickMode("hand")}>
+                <div className="icon-tile"><Icon n="back_hand" /></div><b>Single hand</b>
+                <small>Copy every hand emoji with one hand, one after another.</small>
+              </button>
+              <button className={`mode ${unlockedIn("hands2") ? "" : "locked"}`} disabled={modeBusy || !unlockedIn("hands2")} onClick={() => pickMode("hands2")}>
+                <div className="icon-tile"><Icon n={unlockedIn("hands2") ? "sign_language" : "lock"} /></div><b>Two hands</b>
+                <small>{unlockedIn("hands2") ? "Copy two hand emojis at once, a different pose on each hand." : "Finish Single hand to unlock."}</small>
+              </button>
+              <button className={`mode ${modeBusy ? "loading" : ""} ${unlockedIn("faces") ? "" : "locked"}`} disabled={modeBusy || !unlockedIn("faces")} onClick={() => pickMode("faces")}>
+                <div className="icon-tile"><Icon n={unlockedIn("faces") ? "sentiment_satisfied" : "lock"} /></div><b>Faces</b>
+                <small>{!unlockedIn("faces") ? "Finish Two hands to unlock." : modeBusy ? "Loading face tracking…" : "Smile, surprise, head tilt, brows, wide open. Copy the expression."}</small>
+              </button>
+            </div>
+            {error && <p className="err">{error}</p>}
+            <div><button className="btn btn-ghost" onClick={() => setScreen("home")}><Icon n="arrow_back" />Back to menu</button></div>
+          </main>
+          <Foot />
+        </div>
       )}
 
       {screen === "board" && (
-        <main className="page center">
-          <h2>Leaderboard</h2>
-          {board.length === 0 ? <p className="sub">No scores yet. Finish a run to post one.</p> : (
-            <ol className="lb">
-              {board.map((s, i) => (
-                <li key={i}><span>{s.name}</span><em>Stage {s.stage ?? 1}</em><b>{s.score}</b></li>
-              ))}
-            </ol>
-          )}
-          <button className="ghost" onClick={() => setScreen("home")}>Back to menu</button>
-        </main>
+        <div className="shell">
+          <Top />
+          <main className="center-page">
+            <div className="hero"><h2>Leaderboard</h2><p className="muted">Top runs on this device's server.</p></div>
+            {board.length === 0 ? <p className="lead">No scores yet. Finish a run to post one.</p> : (
+              <ol className="lb">
+                {board.map((s, i) => (
+                  <li key={i}><span className="rank">{i + 1}</span><span>{s.name}</span><em>Stage {s.stage ?? 1}</em><b>{s.score}</b></li>
+                ))}
+              </ol>
+            )}
+            <div><button className="btn btn-ghost" onClick={() => setScreen("home")}><Icon n="arrow_back" />Back to menu</button></div>
+          </main>
+          <Foot />
+        </div>
       )}
 
       {screen === "intro" && (
-        <main className="page center overlay">
-          <p className="kicker">{stage.free ? "Get ready" : stageIdx === 0 ? "Warm up" : `Stage ${stageIdx + 1}`}</p>
-          <h2 className="huge">{stage.name}</h2>
-          <p className="sub">{stage.note}</p>
+        <main className="overlay-page">
+          <div className="panel">
+            <p className="kicker">{stage.free ? "Get ready" : stageIdx === 0 ? "Warm up" : `Stage ${stageIdx + 1}`}</p>
+            <h2 className="huge">{stage.name}</h2>
+            <p className="muted">{stage.note}</p>
+          </div>
         </main>
       )}
 
       {screen === "cleared" && (
-        <main className="page center overlay">
-          <div className="react" key={reaction}>{reaction}</div>
-          <h2 className="huge">Stage {stageIdx + 1} cleared</h2>
-          <p className="sub">{stageIdx === g.stages.length - 1 ? "That was the last stage." : `Next: ${g.stages[stageIdx + 1].name}`}</p>
+        <main className="overlay-page">
+          <div className="panel">
+            <div className="react" key={reaction}>{reaction}</div>
+            <h2 className="huge">Stage {stageIdx + 1} cleared</h2>
+            <p className="muted">{stageIdx === g.stages.length - 1 ? "That was the last stage." : `Next: ${g.stages[stageIdx + 1].name}`}</p>
+          </div>
         </main>
       )}
 
@@ -522,16 +641,15 @@ export default function App() {
       )}
 
       {screen === "over" && (
-        <main className="page center overlay">
-          <h2 className="huge">{won ? (stage.free ? `${MODE_NAMES[g.mode]} complete!` : `All ${g.stages.length} stages cleared`) : "Game over"}</h2>
-          {won && newUnlock && <p className="sub">Unlocked: {MODE_NAMES[newUnlock]}</p>}
-          <p className="big-line">{stage.free ? `Score ${score}` : `Stage ${stageIdx + 1}, score ${score}`}</p>
-          {!won && <button className="big" onClick={retryStage}>{stage.free ? "Play again" : "Retry stage"}</button>}
-          {!won && <button className="white" disabled={!canRevive} onClick={revive}>
-            Revive, keep score ({canRevive ? "1" : "0"}/run)
-          </button>}
-          <button className="white" onClick={endRun}>Back to menu</button>
-          <button className="ghost" onClick={share}>{copied ? "Copied to clipboard" : "Share score"}</button>
+        <main className="overlay-page">
+          <div className="panel">
+            <p className="kicker">{won ? "Nice work" : "Time's up"}</p>
+            <h2 className="huge">{won ? (stage.free ? `${MODE_NAMES[g.mode]} complete!` : `All ${g.stages.length} stages cleared`) : "Game over"}</h2>
+            {won && newUnlock && <p className="muted">Unlocked: {MODE_NAMES[newUnlock]}</p>}
+            <p className="score-line">{stage.free ? `Score ${score}` : `Stage ${stageIdx + 1}, score ${score}`}</p>
+            <p className="score-line">Time {fmtTime(g.playMs)}</p>
+            <button className="btn btn-primary btn-lg" onClick={endRun}>Exit</button>
+          </div>
         </main>
       )}
     </>
