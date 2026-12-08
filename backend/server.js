@@ -5,7 +5,9 @@ import fs from "fs/promises";
 const app = express();
 const FILE = new URL("./scores.json", import.meta.url);
 
-app.use(cors({ origin: /^http:\/\/localhost:\d+$/ }));
+// Allow local dev plus the deployed frontend (set FRONTEND_ORIGIN on Render, no trailing slash).
+const allowed = [/^http:\/\/localhost:\d+$/, process.env.FRONTEND_ORIGIN].filter(Boolean);
+app.use(cors({ origin: allowed }));
 app.use(express.json({ limit: "1kb" }));
 
 const read = async () => {
@@ -33,4 +35,5 @@ app.post("/api/scores", async (req, res) => {
   res.status(201).json({ ok: true });
 });
 
-app.listen(4000, () => console.log("API running on http://localhost:4000"));
+const PORT = process.env.PORT || 4000;
+app.listen(PORT, () => console.log(`API running on port ${PORT}`));
