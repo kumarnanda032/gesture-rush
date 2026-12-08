@@ -1,18 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { HandLandmarker, FaceLandmarker, DrawingUtils } from "@mediapipe/tasks-vision";
-import { GESTURES, FACE_GESTURES, createLandmarker, createFaceLandmarker, classify, classifyFace, faceMetrics } from "./gestures";
+import { GESTURES, FACE_GESTURES, FINGER_POSES, createLandmarker, createFaceLandmarker, classify, classifyFingers, classifyFace, faceMetrics } from "./gestures";
 import { getScores, postScore } from "./api";
 
 const ALL = GESTURES.map((g) => g.id);
 const FACE_ALL = FACE_GESTURES.map((g) => g.id);
+
 const STAGE_SETS = {
-  hand: [
-    { name: "Warm Up", limit: 4, pool: ["palm", "fist", "point"], note: "One hand, 4s timer, basic poses" },
-    { name: "Getting Going", limit: 3.5, pool: ALL, note: "One hand, all five poses" },
-    { name: "Quick Fingers", limit: 3, pool: ALL, note: "One hand, 3s timer" },
-    { name: "Speed Round", limit: 2.5, pool: ALL, note: "One hand, 2.5s timer" },
-    { name: "Final Stage", limit: 2, pool: ALL, note: "One hand, 2s timer. The last one." },
-  ],
+  // Single hand has no stages or rounds: an endless run through every finger combination.
+  hand: [{ name: "Finger Rush", limit: 4, free: true, note: "Copy every hand emoji" }],
   hands2: [
     { name: "Hands Up", limit: 6, pool: ["palm", "fist", "point"], double: true, note: "Use both hands, a different pose on each" },
     { name: "Mix It Up", limit: 5.5, pool: ALL, double: true, note: "Both hands, all five poses" },
@@ -30,11 +26,12 @@ const STAGE_SETS = {
 };
 const FACES = ["😄", "🤩", "😎", "🥳", "😁"];
 const ROUNDS = 3;
+const shuffle = (a) => { const r = [...a]; for (let i = r.length - 1; i > 0; i--) { const j = rnd(i + 1); [r[i], r[j]] = [r[j], r[i]]; } return r; };
 const HOLD_MS = 350;
 const BELTS = [["White", 0], ["Yellow", 15], ["Orange", 40], ["Green", 75], ["Blue", 120], ["Black", 180]];
 const beltFor = (t) => [...BELTS].reverse().find((b) => t >= b[1]);
 const nextBelt = (t) => BELTS.find((b) => b[1] > t);
-const emojiOf = (id) => [...GESTURES, ...FACE_GESTURES].find((x) => x.id === id);
+const emojiOf = (id) => [...GESTURES, ...FACE_GESTURES, ...FINGER_POSES].find((x) => x.id === id);
 
 const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
@@ -156,7 +153,7 @@ export default function App() {
           g.draw.drawConnectors(lm, HandLandmarker.HAND_CONNECTIONS, { color: "#ffd23f", lineWidth: 4 });
           g.draw.drawLandmarks(lm, { color: "#ffffff", radius: 3 });
         });
-        seen = res.landmarks.map(classify).filter(Boolean);
+        seen = res.landmarks.map(g.mode === "hand" ? classifyFingers : classify).filter(Boolean);
       }
       if (g.playing) tick(seen, now);
     }
@@ -175,7 +172,8 @@ export default function App() {
 
   function startPlaying() {
     const stage = g.stages[g.stageIdx];
-    g.target = pickTarget(stage, null);
+    if (stage.free) { g.deck = shuffle(FINGER_POSES.map((p) => p.id)); g.deckPos = 0; g.laps = 0; }
+    g.target = stage.free ? [g.deck[0]] : pickTarget(stage, null);
     g.limit = stage.limit;
     g.deadline = performance.now() + g.limit * 1000;
     g.holdStart = null;
@@ -240,13 +238,29 @@ export default function App() {
     g.score += g.target.length;
     g.round += 1;
     setScore(g.score); setRound(g.round);
+    const stage = g.stages[g.stageIdx];
+    if (stage.free) {
+      // Endless: walk the shuffled deck of finger poses; reshuffle after each lap and get a bit faster.
+      g.deckPos += 1;
+      if (g.deckPos >= g.deck.length) {
+        const last = g.deck[g.deck.length - 1];
+        do { g.deck = shuffle(FINGER_POSES.map((p) => p.id)); } while (g.deck[0] === last);
+        g.deckPos = 0;
+        g.laps += 1;
+        g.limit = Math.max(2, stage.limit - g.laps * 0.5);
+      }
+      g.target = [g.deck[g.deckPos]];
+      g.deadline = now + g.limit * 1000;
+      g.holdStart = null;
+      setTarget(g.target); setPct(1);
+      return;
+    }
     if (g.round >= ROUNDS) {
       g.playing = false;
       setReaction(FACES[rnd(FACES.length)]);
       setScreen("cleared");
       return;
     }
-    const stage = g.stages[g.stageIdx];
     g.target = pickTarget(stage, [...g.target].sort().join());
     g.deadline = now + g.limit * 1000;
     g.holdStart = null;
@@ -285,7 +299,7 @@ export default function App() {
   }
   async function openBoard() { setBoard(await getScores()); setScreen("board"); }
   async function share() {
-    const text = `I reached Stage ${(g.best || 1)} with ${g.score} points in Gesture Rush!`;
+    const text = g.mode === "hand" ? `I scored ${g.score} points in Gesture Rush!` : `I reached Stage ${(g.best || 1)} with ${g.score} points in Gesture Rush!`;
     try { await navigator.clipboard.writeText(text); setCopied(true); } catch { /* ignore */ }
   }
   useEffect(() => { getScores().then(setBoard); }, []);
@@ -341,7 +355,7 @@ export default function App() {
           <div className="modes">
             <button className="mode" disabled={modeBusy} onClick={() => pickMode("hand")}>
               <span>☝️</span><b>Single hand</b>
-              <small>{STAGE_SETS.hand.length} stages, {ROUNDS} rounds each. Copy the pose with one hand.</small>
+              <small>Copy every hand emoji with one hand, one after another. No stages, just keep going.</small>
             </button>
             <button className="mode" disabled={modeBusy} onClick={() => pickMode("hands2")}>
               <span>✌️</span><b>Two hands</b>
@@ -373,7 +387,7 @@ export default function App() {
 
       {screen === "intro" && (
         <main className="page center overlay">
-          <p className="kicker">{stageIdx === 0 ? "Warm up" : `Stage ${stageIdx + 1}`}</p>
+          <p className="kicker">{stage.free ? "Get ready" : stageIdx === 0 ? "Warm up" : `Stage ${stageIdx + 1}`}</p>
           <h2 className="huge">{stage.name}</h2>
           <p className="sub">{stage.note}</p>
         </main>
@@ -390,13 +404,15 @@ export default function App() {
       {screen === "play" && (
         <div className="hud">
           <div className="hl">
-            <p className="stg">Stage {stageIdx + 1}: {stage.name}</p>
+            <p className="stg">{stage.free ? stage.name : `Stage ${stageIdx + 1}: ${stage.name}`}</p>
             <p className="pts">{score}</p>
           </div>
           <div className="card" key={target.join() + round}>
             <div className="em">{target.map((id) => <span key={id}>{emojiOf(id).emoji}</span>)}</div>
             <b>{target.map((id) => emojiOf(id).label).join(" + ")}</b>
-            <small>Round {round + 1} / {ROUNDS}{stage.double ? ", show both hands" : ""}</small>
+            {stage.free
+              ? <small>Copy the hand pose. Thumb doesn't count.</small>
+              : <small>Round {round + 1} / {ROUNDS}{stage.double ? ", show both hands" : ""}</small>}
             <div className="bar"><i style={{ width: `${pct * 100}%` }} /></div>
           </div>
           {g.mode === "faces" && (
@@ -412,8 +428,8 @@ export default function App() {
       {screen === "over" && (
         <main className="page center overlay">
           <h2 className="huge">{won ? `All ${g.stages.length} stages cleared` : "Game over"}</h2>
-          <p className="big-line">Stage {stageIdx + 1}, score {score}</p>
-          {!won && <button className="big" onClick={retryStage}>Retry stage</button>}
+          <p className="big-line">{stage.free ? `Score ${score}` : `Stage ${stageIdx + 1}, score ${score}`}</p>
+          {!won && <button className="big" onClick={retryStage}>{stage.free ? "Play again" : "Retry stage"}</button>}
           {!won && <button className="white" disabled={!canRevive} onClick={revive}>
             Revive, keep score ({canRevive ? "1" : "0"}/run)
           </button>}

@@ -40,6 +40,26 @@ export function classify(lm) {
   return null;
 }
 
+// Single-hand mode: every hand emoji that can be told apart by which of the four
+// fingers (index, middle, ring, pinky) are up. The thumb is ignored because it is
+// too unreliable to track. Bits are in the order index, middle, ring, pinky.
+export const FINGER_POSES = [
+  { id: "f_0000", label: "Fist", emoji: "✊" },
+  { id: "f_1000", label: "Point Up", emoji: "☝️" },
+  { id: "f_1100", label: "Peace Sign", emoji: "✌️" },
+  { id: "f_1001", label: "Rock On", emoji: "🤘" },
+  { id: "f_0001", label: "Call Me", emoji: "🤙" },
+  { id: "f_0111", label: "OK Sign", emoji: "👌" },
+  { id: "f_1111", label: "Open Palm", emoji: "🖐️" },
+];
+
+// Reports exactly which of the four fingers are up, so every pose is detectable.
+export function classifyFingers(lm) {
+  const wrist = lm[0];
+  const up = (tip, pip) => (dist(lm[tip], wrist) > dist(lm[pip], wrist) * 1.05 ? 1 : 0);
+  return `f_${[up(8, 6), up(12, 10), up(16, 14), up(20, 18)].join("")}`;
+}
+
 export const FACE_GESTURES = [
   { id: "smile", label: "Big Smile", emoji: "😁" },
   { id: "surprise", label: "Surprise", emoji: "😲" },

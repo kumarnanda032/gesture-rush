@@ -76,3 +76,4 @@ input::placeholder { color: rgba(255, 255, 255, 0.6); }
 .mode:disabled.loading { opacity: 1; outline: 3px solid var(--sun); outline-offset: 2px; cursor: progress; }
 .det { position: absolute; left: 50%; bottom: 24px; transform: translateX(-50%); margin: 0; padding: 8px 18px; border-radius: 999px; background: rgba(13, 20, 64, 0.85); color: var(--white); font-weight: 700; }
 .det small { display: block; font-weight: 400; font-size: 0.75rem; opacity: 0.8; text-align: center; }
+
